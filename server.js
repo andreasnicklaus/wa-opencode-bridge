@@ -379,6 +379,35 @@ function withTimeout(promise, ms) {
   ]);
 }
 
+// ---------- Health probes ----------
+async function checkOpenwa() {
+  try {
+    const res = await fetch(openwaBase, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${OPENWA_API_KEY}` },
+    });
+    if (!res.ok) return { ok: false, reason: `http:${res.status}` };
+    const payload = await res.json().catch(() => null);
+    const status = payload?.status;
+    if (status === "ready") return { ok: true };
+    return { ok: false, reason: `session:${status || "unknown"}` };
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  }
+}
+
+async function checkOpencode() {
+  try {
+    const res = await fetch(`${OPENCODE_BASE_URL}/api/info`, {
+      method: "GET",
+      headers: opencodeHeaders(),
+    });
+    return res.ok ? { ok: true } : { ok: false, reason: `http:${res.status}` };
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  }
+}
+
 // ---------- Webhook ----------
 const app = express();
 app.use(express.json());
@@ -514,5 +543,22 @@ app.post("/webhook/wa-message", async (req, res) => {
 });
 
 app.get("/healthz", (_req, res) => res.send("ok"));
+
+app.get("/readyz", async (_req, res) => {
+  try {
+    const [openwa, opencode] = await Promise.all([
+      checkOpenwa(),
+      checkOpencode(),
+    ]);
+    const ready = openwa.ok && opencode.ok;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? "ready" : "not_ready",
+      openwa,
+      opencode,
+    });
+  } catch (err) {
+    res.status(500).json({ status: "error", error: String(err) });
+  }
+});
 
 app.listen(PORT, () => console.log(`wa-agent-bridge listening on :${PORT}`));
