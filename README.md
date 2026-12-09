@@ -1,16 +1,24 @@
 # wa-opencode-bridge
 
-[![Node](https://img.shields.io/badge/Node.js-%3E%3D18-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Express](https://img.shields.io/badge/Express-4-000000?logo=express&logoColor=white)](https://expressjs.com/)
+[![Build](https://github.com/andreasnicklaus/wa-opencode-bridge/actions/workflows/docker-build.yml/badge.svg)](https://github.com/andreasnicklaus/wa-opencode-bridge/actions/workflows/docker-build.yml)
+[![Node](https://img.shields.io/badge/Node.js-26.14.0-339933?logo=nodedotjs&logoColor=white)](package.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A tiny HTTP bridge that connects WhatsApp to [opencode](https://opencode.ai) running in server mode. Incoming WhatsApp messages arrive via an OpenWA webhook, are handed to a fresh one-shot opencode session, and the agent's reply is delivered back as a WhatsApp text message using its own WhatsApp MCP tools.
+A tiny HTTP bridge that connects WhatsApp to [opencode](https://opencode.ai) running in server mode — so your agent is reachable from the phone in your pocket, not just a terminal tab. Incoming WhatsApp messages arrive via an OpenWA webhook, are handed to a fresh one-shot opencode session, and the agent's reply is delivered back as a WhatsApp text message using its own WhatsApp MCP tools.
+
+**Status:** actively developed by a single maintainer; no tagged releases yet, so pull `ghcr.io/andreasnicklaus/wa-opencode-bridge:latest` or pin a `sha-` tag. [MIT licensed](LICENSE).
+
+## Why this over the alternative?
+
+If you just want to poke opencode occasionally, its own web UI or TUI is less to run — this exists so the agent is reachable from the phone already in your pocket, by anyone you put on the allowlist. OpenWA's built-in bot replies with canned rules; this hands the message to a real agent that can call tools, read context, and decide. And n8n or Make can relay a webhook to any HTTP endpoint, but they'd still need you to build the session lifecycle, the dedup, the per-sender cap, and the cleanup — this repo is that part, and only that part (2 dependencies, `express` + `undici`).
 
 ## Quick start
 
+Two ways to run it: **Docker** (steps 1–4 below, the usual choice for a server) or **from source** (`npm ci`, see [Run it from source](#run-it-from-source)). Both need the two upstreams first.
+
 1. **Set up the two upstreams**
    - **OpenWA** — a WhatsApp gateway with the REST API and MCP enabled. You need the base URL (e.g. `https://openwa.example.com`) and an API key.
-   - **opencode server** — run `opencode serve` (optionally with `OPENCODE_SERVER_PASSWORD` set for Basic auth) so `http://host:4096` responds. The bridge uses the v2 API: `POST /api/session`, `POST /api/session/<id>/prompt` + `POST /api/experimental/session/<id>/wait`, `GET /api/session/<id>/message`, and `DELETE /api/session/<id>`.
+   - **opencode server** — run `opencode serve` so `http://host:4096` responds. If you protect it with Basic auth, set the password on the server and put the same value in the bridge's `OPENCODE_SERVER_PASSWORD` (username defaults to `opencode`) — a mismatch surfaces only as a `401` on every request. The bridge uses the v2 API: `POST /api/session`, `POST /api/session/<id>/prompt` + `POST /api/experimental/session/<id>/wait`, `GET /api/session/<id>/message`, and `DELETE /api/session/<id>`.
 
 2. **Write a production `docker-compose.yml`**
 
@@ -28,6 +36,9 @@ A tiny HTTP bridge that connects WhatsApp to [opencode](https://opencode.ai) run
          OPENWA_API_KEY: "${OPENWA_API_KEY}"
          OPENWA_SESSION_ID: "${OPENWA_SESSION_ID}"
          OPENCODE_BASE_URL: "http://opencode.example.com:4096"
+         OPENCODE_SERVER_USERNAME: "${OPENCODE_SERVER_USERNAME:-opencode}"
+         OPENCODE_SERVER_PASSWORD: "${OPENCODE_SERVER_PASSWORD}"
+         ALLOWED_SENDERS: "${ALLOWED_SENDERS}"
          STILL_WORKING_AFTER_MS: "60000"
        volumes:
          - wa-opencode-bridge-data:/data
@@ -41,6 +52,10 @@ A tiny HTTP bridge that connects WhatsApp to [opencode](https://opencode.ai) run
    ```bash
    docker compose up -d
    ```
+
+   > **`.env` is for substitution, not injection.** Compose reads `.env` only to fill in the variable references above — it does **not** pass the file's other variables into the container. Any variable the bridge needs must also appear under `environment:`, or it will be missing at runtime. If `OPENCODE_BASE_URL` points at a password-protected `opencode serve` but `OPENCODE_SERVER_PASSWORD` isn't wired here, every opencode call fails with an unexplained `401`.
+
+   > **Set `ALLOWED_SENDERS` before exposing this publicly.** With it unset the bridge replies to *anyone* who messages the number.
 
    See [Configuration](#configuration) for the full list of variables.
 
@@ -63,14 +78,14 @@ Send a WhatsApp message to the session's number and the agent should reply.
 7. **Safety net** — if the agent produced text but never invoked the send tool, the bridge sends the text itself so the user isn't left hanging.
 8. **Cleanup** — the 👀 reaction is cleared and the throwaway session is deleted. The exchange is appended to `log.jsonl`.
 
-Everything is stateless except the per-day usage counters persisted in the `DATA_DIR` (default `/data`).
+State is limited to the `DATA_DIR` (default `/data`): `usage.json` (per-day counters) and `log.jsonl` (a transcript of every exchange). Nothing is kept on the opencode server — sessions are deleted after each message unless `KEEP_SESSIONS` is set.
 
 ## Configuration
 
 | Variable                   | Default               | Description                                                                                                                            |
 | -------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `OPENWA_BASE_URL`          | _(required)_          | OpenWA base URL (e.g. `https://openwa.example.com`). The session URL is constructed from this + `OPENWA_SESSION_ID`.                   |
-| `OPENWA_API_KEY`           | _(required)_          | Bearer token for the OpenWA REST API.                                                                                                  |
+| `OPENWA_API_KEY`           | _(required)_          | Bearer token for the OpenWA REST API. Required for OpenWA calls, but not validated at startup — the server boots without it and then fails per request. |
 | `OPENWA_SESSION_ID`        | _(required)_          | WhatsApp session UUID (e.g. `3ccddb36-ad0b-4901-83d4-4d09bd72fb97`). Used for all OpenWA API calls and injected into the agent prompt. |
 | `OPENCODE_BASE_URL`        | _(required)_          | opencode server URL, e.g. `http://opencode:4096`.                                                                                      |
 | `OPENCODE_AGENT`           | _(none)_              | Optional named agent/mode to use for the bot, e.g. `whatsapp-assistant`.                                                               |
@@ -82,9 +97,22 @@ Everything is stateless except the per-day usage counters persisted in the `DATA
 | `PROMPT_TIMEOUT_MS`        | `300000`              | Max time to wait for the agent before erroring (default 5 min). Also sets the HTTP client (undici) headers/body timeout for OpenCode requests, so long jobs aren't cut off early. Any upstream proxy (e.g. Nginx Proxy Manager `proxy_read_timeout`) must be set to at least this value. |
 | `STILL_WORKING_AFTER_MS`   | _(none)_              | If set, send a "Still working on it…" interim message after this many ms.                                                              |
 | `DATA_DIR`                 | `/data`               | Directory for `log.jsonl` and `usage.json`.                                                                                            |
+| `PORT`                     | `3210`                | Port the bridge listens on.                                                                                                           |
 | `KEEP_SESSIONS`            | _(empty)_             | If set to any non-empty value, sessions are not deleted after each message (for debugging).                                            |
 
-A ready-made `docker-compose.yml` is included that wires up the env vars (with `OPENWA_SESSION_ID`, `OPENWA_API_KEY`, and `OPENCODE_SERVER_PASSWORD` read from your `.env`) and mounts `./data:/data`.
+The bridge itself exposes three routes: `POST /webhook/wa-message` (the OpenWA webhook), `GET /healthz` (liveness), and `GET /readyz` (checks it can reach both OpenWA and the opencode server, returning `503` otherwise — useful as a Docker healthcheck or reverse-proxy probe).
+
+A ready-made `docker-compose.yml` is included for running from a checkout (`docker compose up -d` builds the image locally and bind-mounts `./data:/data`). It wires `OPENWA_SESSION_ID`, `OPENWA_API_KEY`, `ALLOWED_SENDERS`, and `OPENCODE_SERVER_PASSWORD` from your `.env`; the production example above uses the published GHCR image and a named volume instead. Either way, the `.env` note in Quick start applies: those variables must be listed under `environment:` to reach the container.
+
+## Run it from source
+
+```bash
+npm ci
+npm test        # 25 tests across 3 files: allowlist, response parsing, model parsing
+node server.js  # or: npm start
+```
+
+Requires Node 26.14.0 (see `engines` in `package.json`). This runs the bridge on `localhost:3210` with the same env vars as the container — the [Configuration](#configuration) table applies unchanged.
 
 ## Debugging
 
