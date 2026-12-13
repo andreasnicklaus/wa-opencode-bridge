@@ -2,10 +2,10 @@
   "name": "wa-opencode-bridge",
   "version": "1.0.0",
   "type": "module",
-  "main": "server.js",
+  "main": "src/index.js",
   "scripts": {
-    "start": "node server.js",
-    "test": "node --test"
+    "start": "node src/index.js",
+    "test": "node --test test"
   },
   "engines": {
     "node": "26.14.0"

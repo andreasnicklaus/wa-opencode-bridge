@@ -2,10 +2,10 @@ import express from "express";
 import fs from "fs";
 import path from "path";
 import { Agent, fetch } from "undici";
-import { buildPrompt } from "./prompt.js";
-import { isAllowed, isLidJid, phoneFromJid } from "./sender-allowlist.js";
-import { hasSendTool, latestAssistantText } from "./opencode-response.js";
-import { parseOpenCodeModel } from "./opencode-model.js";
+import { buildPrompt } from "./messaging/prompt.js";
+import { isAllowed, isLidJid, phoneFromJid } from "./messaging/sender-allowlist.js";
+import { hasSendTool, latestAssistantText } from "./integrations/opencode/response.js";
+import { parseOpenCodeModel } from "./integrations/opencode/model.js";
 
 // ---------- Config ----------
 const {

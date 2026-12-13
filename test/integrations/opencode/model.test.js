@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseOpenCodeModel } from "./opencode-model.js";
+import { parseOpenCodeModel } from "../../../src/integrations/opencode/model.js";
 
 test("returns null for unset/empty input", () => {
   assert.equal(parseOpenCodeModel(undefined), null);
