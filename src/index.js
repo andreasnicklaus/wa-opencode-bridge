@@ -2,10 +2,19 @@ import express from "express";
 import fs from "fs";
 import path from "path";
 import { Agent, fetch } from "undici";
+import { verifyWebhookSignature } from "./security/webhook-signature.js";
 import { buildPrompt } from "./messaging/prompt.js";
 import { isAllowed, isLidJid, phoneFromJid } from "./messaging/sender-allowlist.js";
 import { hasSendTool, latestAssistantText } from "./integrations/opencode/response.js";
 import { parseOpenCodeModel } from "./integrations/opencode/model.js";
+import {
+  isAllowedMime,
+  mediaConfig,
+  mediaKind,
+  normalizeMediaMessage,
+  parseInlineMedia,
+  safeFileName,
+} from "./media/processor.js";
 
 // ---------- Config ----------
 const {
@@ -24,7 +33,10 @@ const {
   PROMPT_TIMEOUT_MS = 300000,
   STILL_WORKING_AFTER_MS, // if set, send "Still working on it…" after this many ms
   DATA_DIR = "/data",
+  OPENWA_WEBHOOK_SECRET = "",
 } = process.env;
+
+const mediaSettings = mediaConfig(process.env);
 
 if (!OPENWA_BASE_URL || !OPENWA_SESSION_ID || !OPENCODE_BASE_URL) {
   console.error(
@@ -124,6 +136,7 @@ async function waCall(pathSuffix, body) {
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${OPENWA_API_KEY}`,
+      "X-API-Key": OPENWA_API_KEY,
     },
     body: JSON.stringify(body),
   });
@@ -138,6 +151,114 @@ const sendText = (chatId, text) =>
   waCall("/messages/send-text", { chatId, text });
 const react = (chatId, messageId, emoji) =>
   waCall("/messages/react", { chatId, messageId, emoji });
+
+function mediaFetch(url, options) {
+  return fetch(url, {
+    ...options,
+    signal: AbortSignal.timeout(mediaSettings.requestTimeoutMs),
+  });
+}
+
+async function downloadStoredMedia(chatId, messageId, mime) {
+  const res = await mediaFetch(
+    `${openwaBase}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/media`,
+    {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${OPENWA_API_KEY}`,
+      "X-API-Key": OPENWA_API_KEY,
+    },
+    },
+  );
+  if (!res.ok) throw new Error(`OpenWA stored media failed: ${res.status}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (!bytes.length) throw new Error("OpenWA returned empty stored media");
+  if (bytes.length > mediaSettings.maxBytes) {
+    throw new Error(`media exceeds ${mediaSettings.maxBytes} byte limit`);
+  }
+  return { mime: String(mime || res.headers.get("content-type") || "application/octet-stream").split(";")[0].toLowerCase(), buffer: bytes };
+}
+
+async function getMediaBytes(normalized, media) {
+  if (media.data) return parseInlineMedia(media.data, media.mime, mediaSettings.maxBytes);
+  return downloadStoredMedia(normalized.chatId, normalized.messageId, media.mime);
+}
+
+async function transcribeAudio(buffer, mime) {
+  if (!mediaSettings.sttUrl) {
+    throw new Error("audio transcription is not configured");
+  }
+  const form = new FormData();
+  form.append("file", new Blob([buffer], { type: mime }), "voice-note");
+  form.append("model", mediaSettings.sttModel);
+  const res = await mediaFetch(mediaSettings.sttUrl, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) throw new Error(`audio transcription failed: ${res.status}`);
+  const payload = await res.json().catch(() => null);
+  const text = payload?.text?.trim();
+  if (!text) throw new Error("audio transcription returned no text");
+  return text;
+}
+
+async function prepareMedia(normalized) {
+  const notices = [];
+  const files = [];
+  const transcripts = [];
+  if (!normalized.hasMedia) return { files, notices, transcripts };
+
+  const mediaItems = normalized.mediaItems.slice(0, mediaSettings.maxAttachments);
+  if (normalized.mediaItems.length > mediaItems.length) {
+    notices.push(`media attachments exceed the ${mediaSettings.maxAttachments} item limit`);
+  }
+  let totalBytes = 0;
+  for (const media of mediaItems) {
+    const kind = mediaKind(media);
+    if (kind === "unknown") {
+      notices.push(`unrecognized ${media.type || "media"} attachment`);
+      continue;
+    }
+
+    let decoded;
+    try {
+      decoded = await getMediaBytes(normalized, media);
+    } catch (err) {
+      notices.push(`${kind} attachment unavailable (${err.message})`);
+      continue;
+    }
+
+    if (totalBytes + decoded.buffer.length > mediaSettings.maxAggregateBytes) {
+      notices.push(`media attachments exceed the ${mediaSettings.maxAggregateBytes} byte aggregate limit`);
+      continue;
+    }
+    totalBytes += decoded.buffer.length;
+
+    const effectiveMime = media.mime || decoded.mime;
+    if (media.mime && media.mime.toLowerCase() !== decoded.mime.toLowerCase()) {
+      notices.push(`${kind} attachment MIME mismatch (${media.mime} vs ${decoded.mime})`);
+      continue;
+    }
+    if (kind !== "audio" && !isAllowedMime(effectiveMime, mediaSettings.allowedMime)) {
+      notices.push(`${kind} attachment has unsupported MIME type ${effectiveMime}`);
+      continue;
+    }
+
+    if (kind === "audio") {
+      try {
+        transcripts.push(await transcribeAudio(decoded.buffer, effectiveMime));
+      } catch (err) {
+        notices.push(`audio attachment unavailable (${err.message})`);
+      }
+    } else {
+      files.push({
+        uri: `data:${effectiveMime};base64,${decoded.buffer.toString("base64")}`,
+        name: safeFileName(media.name, effectiveMime),
+      });
+    }
+  }
+  return { files, notices, transcripts };
+}
 
 const PHONE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const phoneCache = new Map();
@@ -305,13 +426,13 @@ async function waitForReply(sessionId, promptAt) {
   }
 }
 
-async function promptOpencode(sessionId, promptText) {
+async function promptOpencode(sessionId, promptText, files = []) {
   const start = Date.now();
   const res = await fetch(`${OPENCODE_BASE_URL}/api/session/${sessionId}/prompt`, {
     method: "POST",
     headers: opencodeHeaders(),
     dispatcher: opencodeDispatcher,
-    body: JSON.stringify({ text: promptText }),
+    body: JSON.stringify({ text: promptText, ...(files.length ? { files } : {}) }),
   });
   if (!res.ok)
     throw new Error(
@@ -410,29 +531,39 @@ async function checkOpencode() {
 
 // ---------- Webhook ----------
 const app = express();
-app.use(express.json());
+app.use(express.json({
+  verify: (req, _res, buffer) => {
+    req.rawBody = Buffer.from(buffer);
+  },
+}));
 
 app.post("/webhook/wa-message", async (req, res) => {
+  if (
+    !verifyWebhookSignature(
+      req.rawBody,
+      req.get("X-OpenWA-Signature"),
+      OPENWA_WEBHOOK_SECRET,
+    )
+  ) {
+    res.sendStatus(401);
+    return;
+  }
   res.sendStatus(200); // ack immediately, work continues async
 
-  // OpenWA webhooks wrap the message object under `data` (see §6.6 of its
-  // API spec); fall back to a flat body so hand-crafted requests still work.
-  const msg = req.body?.data || req.body;
+  const normalized = normalizeMediaMessage(req.body);
+  const msg = normalized?.message;
   if (!msg || msg.fromMe) return; // never react to our own outgoing messages
 
-  const senderJid = msg.from || msg.sender?.id || "";
+  const { senderJid, chatId, messageId, text } = normalized;
   const sender = senderJid.replace(/@.*/, "");
-  const chatId = msg.chatId || msg.from;
-  const messageId = msg.id;
-  const text = msg.body || msg.text;
 
   // A reply-to carries the quoted message at top level in the webhook's
   // `data` object (and under metadata.quotedMessage for hand-crafted bodies).
-  const quoted = msg.quotedMessage || msg.metadata?.quotedMessage || null;
+  const quoted = normalized.quoted;
   const quotedMessageId = quoted?.id || null;
   const quotedBody = quoted?.body || null;
 
-  if (!text || !chatId || !messageId) return;
+  if (!chatId || !messageId || (!text && !normalized.hasMedia)) return;
 
   if (isDuplicateMessage(messageId)) {
     log("webhook duplicate, skipping", {
@@ -466,13 +597,24 @@ app.post("/webhook/wa-message", async (req, res) => {
     return;
   }
 
-    log("webhook received", {
-      chatId,
-      sender,
-      messageId,
-      quotedBody: quotedBody ? truncate(quotedBody) : null,
-      text: truncate(text),
-    });
+  const { files, notices, transcripts } = await prepareMedia(normalized);
+  if (!text && !files.length && !transcripts.length) {
+    await sendText(chatId, "I couldn't access usable content from that message.");
+    return;
+  }
+
+  log("webhook received", {
+    chatId,
+    sender,
+    messageId,
+    quotedBody: quotedBody ? truncate(quotedBody) : null,
+    text: text ? truncate(text) : null,
+    mediaType: normalized.type || null,
+    mediaMime: normalized.mime || null,
+    attachmentCount: files.length,
+    transcriptionCount: transcripts.length,
+    unavailableMedia: notices.length,
+  });
   await react(chatId, messageId, "👀");
 
   let stillWorkingTimer;
@@ -491,9 +633,17 @@ app.post("/webhook/wa-message", async (req, res) => {
       agent: OPENCODE_AGENT || null,
       model: openCodeModel,
     });
-    const prompt = buildPrompt({ chatId, sender, text, quotedMessageId, quotedBody });
+    const prompt = buildPrompt({
+      chatId,
+      sender,
+      text: text || "(media message; see the attached content or transcription)",
+      quotedMessageId,
+      quotedBody,
+      mediaNotice: notices.length ? notices.join("\n- ") : null,
+      transcript: transcripts.length ? transcripts.join("\n") : null,
+    });
     const { sentText, usedSendTool, responseKind } = await withTimeout(
-      promptOpencode(sessionId, prompt),
+      promptOpencode(sessionId, prompt, files),
       Number(PROMPT_TIMEOUT_MS),
     );
     clearTimeout(stillWorkingTimer);
@@ -511,7 +661,7 @@ app.post("/webhook/wa-message", async (req, res) => {
     logExchange({
       chatId,
       sender,
-      incoming: text,
+      incoming: text || null,
       quotedMessageId,
       quotedBody,
       reply: sentText || null,
@@ -527,7 +677,7 @@ app.post("/webhook/wa-message", async (req, res) => {
     logExchange({
       chatId,
       sender,
-      incoming: text,
+      incoming: text || null,
       error: String(err),
       sessionId,
     });

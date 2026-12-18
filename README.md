@@ -17,7 +17,7 @@ If you just want to poke opencode occasionally, its own web UI or TUI is less to
 Two ways to run it: **Docker** (steps 1–4 below, the usual choice for a server) or **from source** (`npm ci`, see [Run it from source](#run-it-from-source)). Both need the two upstreams first.
 
 1. **Set up the two upstreams**
-   - **OpenWA** — a WhatsApp gateway with the REST API and MCP enabled. You need the base URL (e.g. `https://openwa.example.com`) and an API key.
+   - **OpenWA** — a WhatsApp gateway with the REST API and MCP enabled. You need the base URL (e.g. `https://openwa.example.com`) and an API key. Media forwarding uses OpenWA's inline and stored-message media support.
    - **opencode server** — run `opencode serve` so `http://host:4096` responds. If you protect it with Basic auth, set the password on the server and put the same value in the bridge's `OPENCODE_SERVER_PASSWORD` (username defaults to `opencode`) — a mismatch surfaces only as a `401` on every request. The bridge uses the v2 API: `POST /api/session`, `POST /api/session/<id>/prompt` + `POST /api/experimental/session/<id>/wait`, `GET /api/session/<id>/message`, and `DELETE /api/session/<id>`.
 
 2. **Write a production `docker-compose.yml`**
@@ -78,6 +78,8 @@ Send a WhatsApp message to the session's number and the agent should reply.
 7. **Safety net** — if the agent produced text but never invoked the send tool, the bridge sends the text itself so the user isn't left hanging.
 8. **Cleanup** — the 👀 reaction is cleared and the throwaway session is deleted. The exchange is appended to `log.jsonl`.
 
+For inbound media, images, video, and allowlisted documents are read from OpenWA's `media.data` webhook field and sent to OpenCode as inline file attachments. When OpenWA omits the inline blob, the bridge retrieves it from the stored-message media endpoint. Voice notes are sent to the local Speaches/faster-whisper service in the included Compose setup and included as labeled text. Media that cannot be forwarded is reported in the agent prompt; mixed messages continue with any usable content.
+
 State is limited to the `DATA_DIR` (default `/data`): `usage.json` (per-day counters) and `log.jsonl` (a transcript of every exchange). Nothing is kept on the opencode server — sessions are deleted after each message unless `KEEP_SESSIONS` is set.
 
 ## Configuration
@@ -99,6 +101,32 @@ State is limited to the `DATA_DIR` (default `/data`): `usage.json` (per-day coun
 | `DATA_DIR`                 | `/data`               | Directory for `log.jsonl` and `usage.json`.                                                                                            |
 | `PORT`                     | `3210`                | Port the bridge listens on.                                                                                                           |
 | `KEEP_SESSIONS`            | _(empty)_             | If set to any non-empty value, sessions are not deleted after each message (for debugging).                                            |
+
+Media configuration is additionally controlled by `STT_URL`, `STT_MODEL` (default `whisper-1`), `MAX_MEDIA_BYTES` (default `20971520`), `MAX_MEDIA_AGGREGATE_BYTES` (default `52428800`), `MAX_MEDIA_ATTACHMENTS` (default `10`), `MEDIA_REQUEST_TIMEOUT_MS` (default `30000`), and `MEDIA_ALLOWED_MIME`. The included Compose setup points `STT_URL` at the local Speaches service and uses `Systran/faster-whisper-small`; the first startup downloads that model into the `speaches-hf-cache` volume. Audio is reported unavailable when `STT_URL` is unset.
+
+Set `OPENWA_WEBHOOK_SECRET` to the same secret configured on the OpenWA webhook to verify its `X-OpenWA-Signature: sha256=<hex>` HMAC header. When unset, signature verification remains disabled for backward compatibility.
+
+### Configure the OpenWA webhook secret
+
+1. Open the OpenWA dashboard at `https://openwa.andreasnicklaus.de`.
+2. Open **Webhooks** in the dashboard navigation.
+3. Click **New Webhook**.
+4. Select the WhatsApp session used by this bridge.
+5. Set the webhook URL to:
+   ```text
+   https://<your-bridge-host>/webhook/wa-message
+   ```
+6. Select the `message.received` event.
+7. In **Authentication**, click **Generate** next to **Secret**.
+8. Click **Copy** immediately and save the value in the bridge's `.env` file:
+   ```env
+   OPENWA_WEBHOOK_SECRET=<paste-the-copied-secret>
+   ```
+9. Save the webhook in OpenWA, then restart the bridge so it loads the secret.
+
+OpenWA does not return webhook secrets in its API responses. If you lose the generated value, edit the webhook, generate a new secret, copy it again, update the bridge `.env`, and restart the bridge. The bridge verifies the HMAC over the raw JSON body before acknowledging the webhook.
+
+For the current OpenWA deployment, configure media delivery in OpenWA itself with `WEBHOOK_MEDIA_INLINE_MAX_BYTES` and `WEBHOOK_MAX_PAYLOAD_BYTES`. OpenWA defaults to a 1 MiB inline-media cap. Enable `CHAT_MEDIA_ARCHIVE_ENABLED=true` when the bridge must retrieve media that OpenWA omitted from the webhook; `CHAT_MEDIA_ARCHIVE_MAX_BYTES` controls the archive size cap.
 
 The bridge itself exposes three routes: `POST /webhook/wa-message` (the OpenWA webhook), `GET /healthz` (liveness), and `GET /readyz` (checks it can reach both OpenWA and the opencode server, returning `503` otherwise — useful as a Docker healthcheck or reverse-proxy probe).
 
