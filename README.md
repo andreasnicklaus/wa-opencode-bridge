@@ -8,6 +8,8 @@ A tiny HTTP bridge that connects WhatsApp to [opencode](https://opencode.ai) run
 
 **Status:** actively developed by a single maintainer; no tagged releases yet, so pull `ghcr.io/andreasnicklaus/wa-opencode-bridge:latest` or pin a `sha-` tag. [MIT licensed](LICENSE).
 
+Every open PR also publishes `ghcr.io/andreasnicklaus/wa-opencode-bridge:pr-<N>` and `:<branch-name>` images, so a branch can be tested without merging.
+
 ## Why this over the alternative?
 
 If you just want to poke opencode occasionally, its own web UI or TUI is less to run — this exists so the agent is reachable from the phone already in your pocket, by anyone you put on the allowlist. OpenWA's built-in bot replies with canned rules; this hands the message to a real agent that can call tools, read context, and decide. And n8n or Make can relay a webhook to any HTTP endpoint, but they'd still need you to build the session lifecycle, the dedup, the per-sender cap, and the cleanup — this repo is that part, and only that part (2 dependencies, `express` + `undici`).

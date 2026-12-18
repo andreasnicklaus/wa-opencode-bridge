@@ -1,7 +1,7 @@
 services:
   wa-opencode-bridge:
     build: .
-    image: andreasnicklaus/wa-opencode-bridge:latest
+    image: ghcr.io/andreasnicklaus/wa-opencode-bridge:latest
     restart: unless-stopped
     ports:
       - "3210:3210"
