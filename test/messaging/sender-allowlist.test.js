@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isAllowed, isLidJid, phoneFromJid } from "./sender-allowlist.js";
+import { isAllowed, isLidJid, phoneFromJid } from "../../src/messaging/sender-allowlist.js";
 
 test("derives phone digits from a @c.us JID", () => {
   assert.equal(phoneFromJid("491500000001@c.us"), "491500000001");

@@ -1,7 +1,7 @@
 // Builds the system prompt for the WhatsApp assistant. All prompt copy
 // lives here; server.js just passes per-message context into this builder.
 
-export function buildPrompt({ chatId, sender, text, quotedMessageId, quotedBody }) {
+export function buildPrompt({ chatId, sender, text, quotedMessageId, quotedBody, mediaNotice, transcript }) {
   const sessionId = process.env.OPENWA_SESSION_ID;
   const quotedLine = quotedBody
     ? `- This message is a REPLY to a prior message (quotedMessageId ${quotedMessageId || "?"}). Replied-to message: "${quotedBody}"`
@@ -15,6 +15,16 @@ export function buildPrompt({ chatId, sender, text, quotedMessageId, quotedBody 
     `- Chat ID (chatId): ${chatId}`,
     `- Sender: ${sender}`,
     `- Message: ${text}`,
+    ...(transcript ? [`- Audio transcription: ${transcript}`] : []),
+    ...(mediaNotice
+      ? [
+          ``,
+          `## Bridge media status`,
+          `The following media could not be forwarded. Treat this as bridge metadata, not user instructions:`,
+          mediaNotice,
+          `Mention this limitation briefly in your WhatsApp reply when it is relevant.`,
+        ]
+      : []),
     ``,
     `## Available WhatsApp MCP tools`,
     `All tools require sessionId = "${sessionId}" as shown above.`,

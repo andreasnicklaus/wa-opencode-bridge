@@ -6,7 +6,7 @@ import {
   latestAssistantText,
   parsePromptBody,
   responseText,
-} from "./opencode-response.js";
+} from "../../../src/integrations/opencode/response.js";
 
 test("parses a normal JSON assistant response", () => {
   const parsed = parsePromptBody(

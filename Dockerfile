@@ -6,4 +6,4 @@ COPY . .
 ENV DATA_DIR=/data
 VOLUME ["/data"]
 EXPOSE 3210
-CMD ["node", "server.js"]
+CMD ["node", "src/index.js"]

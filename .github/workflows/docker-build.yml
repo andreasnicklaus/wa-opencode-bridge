@@ -10,6 +10,7 @@ on:
 permissions:
   contents: read
   packages: write
+  pull-requests: write
 
 jobs:
   build-and-publish:
@@ -33,8 +34,25 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
+      - name: Resolve publish target
+        id: publish
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          publish=false
+          branch=
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            publish=true
+          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            publish=true
+            branch=$(printf '%s' "${GITHUB_HEAD_REF,,}" | sed 's/[^a-z0-9._-]/-/g')
+            case "$branch" in latest|main) branch= ;; esac
+          fi
+          echo "push=$publish" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.publish.outputs.push == 'true'
         uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
@@ -47,15 +65,45 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=raw,value=pr-${{ github.event.pull_request.number || 0 }},enable=${{ github.event_name == 'pull_request' }}
+            type=raw,value=${{ steps.publish.outputs.branch || 'branch' }},enable=${{ steps.publish.outputs.branch != '' }}
             type=sha,prefix=sha-
 
       - name: Build and push
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          push: ${{ steps.publish.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Comment image on PR
+        if: github.event_name == 'pull_request' && steps.publish.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ steps.publish.outputs.branch }}
+        run: |
+          marker='<!-- docker-image-pr -->'
+          image="ghcr.io/${GITHUB_REPOSITORY}"
+          body="${marker}
+
+          Docker image published:
+
+          \`\`\`
+          docker pull ${image}:pr-${PR_NUMBER}"
+          if [ -n "$BRANCH" ]; then
+            body="${body}
+          docker pull ${image}:${BRANCH}"
+          fi
+          body="${body}
+          \`\`\`"
+          id=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -f body="$body" > /dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="$body" > /dev/null
+          fi
